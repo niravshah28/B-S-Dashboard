@@ -1,186 +1,179 @@
-"""Buyer–Seller dashboard. Workbooks stay in the current Streamlit session."""
-from datetime import date, datetime
-from io import BytesIO
-import re
-
-import pandas as pd
 import streamlit as st
+import pandas as pd
 from openpyxl import load_workbook
+from io import BytesIO
+import datetime
 
-FIELDS = ("Shape", "Color", "Quality", "Seller", "Buyer", "Pointer", "Sieve", "Size (mm)")
-BUYER_HIDE = {"Id", "ID", "Price", "Terms", "Days Seller", "Amt", "Seller", "Broker"}
-NUMERIC = {"Price", "price sold", "Amt", "Buyer Amt", "Misc Exp", "Profit",
-           "Total Receivable", "Sel Wt", "Terms", "Days Seller", "Days Buyer"}
+st.set_page_config(page_title="Buyer-Seller Dashboard", layout="wide")
+st.title("📊 Buyer-Seller Dashboard")
 
+uploaded_file = st.file_uploader("📤 Upload your Excel file", type=["xls", "xlsx", "xlsm"])
 
-def parse_day(value):
-    if isinstance(value, (date, datetime)):
-        return pd.Timestamp(value).normalize()
-    if isinstance(value, str):
-        value = value.strip()
-        return pd.to_datetime(value, errors="coerce", dayfirst=not bool(re.match(r"^\d{4}", value)))
-    return pd.NaT
+# --- Helpers ---
+NUMERIC_COLUMNS = [
+    "Price", "price sold", "Amt", "Buyer Amt", "Misc Exp", "Profit",
+    "Total Receivable", "Sel Wt", "Terms", "Days Seller", "Days Buyer"
+]
 
+def arrow_safe(df: pd.DataFrame) -> pd.DataFrame:
+    # Ensure consistent types for Streamlit's Arrow serialization
+    df = df.copy()
+    # Normalize numeric columns to numeric (strings become NaN)
+    for col in NUMERIC_COLUMNS:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    # Convert remaining object columns to strings to avoid mixed-type issues
+    for col in df.columns:
+        if df[col].dtype == "object" and col not in ["Date"]:
+            df[col] = df[col].astype(str)
+    return df
 
-def read_data(source):
-    source.seek(0)
-    book = load_workbook(source, read_only=True, data_only=True)
+# Load only the 'DATA' sheet
+def load_data(uploaded_file):
     try:
-        if "DATA" not in book.sheetnames:
-            raise ValueError("Choose a workbook with a sheet named DATA.")
-        rows = iter(book["DATA"].values)
-        names = [str(v).strip() if v is not None else "" for v in next(rows, ())]
-        if not any(names):
-            raise ValueError("Put your column headings in row 1 of DATA.")
-        if len(set(filter(bool, names))) != sum(bool(n) for n in names):
-            raise ValueError("Please make the headings in DATA unique.")
-        df = pd.DataFrame(rows, columns=names)
-        df = df.loc[:, df.columns != ""].dropna(how="all").reset_index(drop=True)
-        if "Date" in df:
-            df["Date"] = pd.array([parse_day(v) for v in df["Date"]], dtype="datetime64[us]")
-        for col in df.columns:
-            if col in NUMERIC:
-                numbers = pd.to_numeric(df[col], errors="coerce")
-                if not (df[col].notna() & numbers.isna()).any():
-                    df[col] = numbers
-            if df[col].dtype == object:
-                df[col] = df[col].map(lambda x: str(x).strip() if pd.notna(x) else None)
+        wb = load_workbook(uploaded_file, data_only=True, keep_vba=True)
+        if "DATA" not in wb.sheetnames:
+            st.error("❌ Sheet named 'DATA' not found.")
+            return pd.DataFrame()
+        sheet = wb["DATA"]
+        data = list(sheet.values)
+        headers = data[0]
+        rows = data[1:]
+        df = pd.DataFrame(rows, columns=headers)
+
+        # Format the 'Date' column to dd-mm-yyyy
+        if "Date" in df.columns:
+            date_series = pd.to_datetime(df["Date"], errors="coerce")
+            df["Date"] = date_series.dt.strftime("%d-%m-%Y").fillna("")
+
         return df
-    finally:
-        book.close()
+    except Exception as e:
+        st.error(f"❌ Error loading file: {e}")
+        return pd.DataFrame()
 
+# Export buttons
+def export_buttons(df):
+    st.markdown("### 📤 Export Options")
+    file_name = st.text_input("📝 Enter export file name (without extension)", value="buyer_seller")
 
-def sieve_label(value):
-    if pd.isna(value):
-        return None
-    label = re.sub(r"\s*([+-])\s*", r" \1", str(value)).strip()
-    return label or None
+    # Use the same Arrow-safe df for export to avoid type surprises
+    safe_df = arrow_safe(df)
 
+    col1, col2 = st.columns(2)
+    with col1:
+        csv = safe_df.to_csv(index=False).encode('utf-8')
+        st.download_button("📥 Export CSV", csv, f"{file_name}.csv", "text/csv")
+    with col2:
+        excel_buffer = BytesIO()
+        with pd.ExcelWriter(excel_buffer, engine='xlsxwriter') as writer:
+            safe_df.to_excel(writer, index=False, sheet_name='DATA')
+        st.download_button("📥 Export Excel", excel_buffer.getvalue(), f"{file_name}.xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
-def filter_values(data, column):
-    if column == "Sieve":
-        return data[column].map(sieve_label)
-    return data[column]
+# Segmented views
+def show_segmented_view(full_df):
+    view = st.radio("📂 View Mode", ["All", "Buyer", "Seller"], horizontal=True)
 
-
-def select_rows(data, view, selections, logic, period):
-    eligible = pd.Series(True, index=data.index)
-    if view != "All":
-        eligible &= data[view].fillna("").astype(str).str.strip().ne("")
-    masks = [filter_values(data, k).isin([sieve_label(x) for x in v] if k == "Sieve" else v) for k, v in selections.items() if v]
-    if period:
-        masks.append(data["Date"].between(*map(pd.Timestamp, period)))
-    if masks:
-        tests = pd.concat(masks, axis=1)
-        eligible &= tests.all(axis=1) if logic == "AND" else tests.any(axis=1)
-    columns = data.columns[:14] if view == "Seller" else data.columns
-    hidden = {"Profit"}
     if view == "Buyer":
-        hidden |= BUYER_HIDE
+        df = full_df[full_df["Buyer"].notna()].copy()
     elif view == "Seller":
-        hidden.add("Id Buyer")
-    result = data.loc[eligible, [c for c in columns if c not in hidden]].copy()
-    if "Date" in result:
-        result["Date"] = result["Date"].dt.strftime("%d-%m-%Y").fillna("")
-    return result
-
-
-def excel_bytes(frame):
-    buffer = BytesIO()
-    options = {"strings_to_formulas": False, "strings_to_urls": False}
-    with pd.ExcelWriter(buffer, engine="xlsxwriter", engine_kwargs={"options": options}) as writer:
-        frame.to_excel(writer, sheet_name="DATA", index=False, freeze_panes=(1, 0))
-        writer.sheets["DATA"].set_column(0, len(frame.columns)-1, 18)
-    return buffer.getvalue()
-
-
-def csv_bytes(frame):
-    safe = frame.copy()
-    for col in safe:
-        if not pd.api.types.is_numeric_dtype(safe[col]):
-            safe[col] = safe[col].map(lambda v: "'" + v if isinstance(v, str)
-                                      and v.lstrip().startswith(("=", "+", "-", "@")) else v)
-    return safe.to_csv(index=False).encode("utf-8-sig")
-
-
-def cards(frame, view):
-    count = (len(frame)+7)//8
-    page = 1
-    if count > 1:
-        page = st.number_input(f"Page (1–{count})", 1, count, step=1)
-    for idx, row in frame.iloc[(page-1)*8:page*8].iterrows():
-        values = {k: str(v) for k, v in row.items() if pd.notna(v) and str(v).strip()}
-        party = "Buyer" if view == "Buyer" else "Seller"
-        title = values.get(party) or values.get("Buyer") or f"Record {idx+1}"
-        with st.container(border=True):
-            st.text(title)
-            details = "  ·  ".join(values[k] for k in ("Date", "Shape", "Color", "Quality", "Sieve") if k in values)
-            if details:
-                st.text(details)
-            amount = "Buyer Amt" if view == "Buyer" else "Amt"
-            if amount in values:
-                st.text(f"{amount}   {values[amount]}")
-            with st.expander("Record details"):
-                for key, value in values.items():
-                    st.text(f"{key}   {value}")
-
-
-def main():
-    st.set_page_config(page_title="Buyer–Seller", page_icon="💎", layout="wide")
-    st.subheader("💎 Buyer–Seller")
-    file = st.file_uploader("Open Excel workbook", type=["xlsx", "xlsm"])
-    if file is None:
-        st.caption("Select a workbook from Files. Use the DATA sheet with headings in row 1. "
-                   "Save after recalculating formulas in Excel. Convert older .xls files to .xlsx first.")
-        st.info("This dashboard sends the workbook to the Streamlit server for processing.")
-        return
-    try:
-        data = read_data(file)
-    except ValueError as exc:
-        st.error(str(exc))
-        return
-    except Exception:
-        st.error("Could not read this file. Save an unencrypted .xlsx copy and try again.")
-        return
-    if data.empty:
-        st.info("No records in DATA.")
-        return
-    view = st.radio("View", ["All"] + [c for c in ("Buyer", "Seller") if c in data], horizontal=True)
-    selected = {}
-    period = None
-    with st.expander("Filters"):
-        with st.form("filters"):
-            logic = st.radio("Match", ["AND", "OR"], horizontal=True)
-            for col in FIELDS:
-                if col in data:
-                    selected[col] = st.multiselect(col, filter_values(data, col).dropna().unique().tolist())
-            if "Date" in data:
-                today = date.today()
-                use_dates = st.checkbox("Filter by date")
-                dates = st.date_input("Date range", (today.replace(day=1), today), format="DD-MM-YYYY")
-                if use_dates:
-                    if len(dates) != 2:
-                        st.warning("Select both dates and apply again.")
-                        st.form_submit_button("Apply filters")
-                        return
-                    period = dates
-            st.form_submit_button("Apply filters", type="primary")
-    result = select_rows(data, view, selected, logic, period)
-    st.caption(f"{len(result):,} of {len(data):,} records · {sum(bool(v) for v in selected.values()) + int(bool(period))} active filters")
-    if result.empty:
-        st.info("No matching records. Change the filters or view.")
-        return
-    with st.expander("Export matching records"):
-        name = st.text_input("File name", "buyer_seller").strip() or "buyer_seller"
-        if st.checkbox("Prepare downloads"):
-            st.download_button("Save Excel", excel_bytes(result), name + ".xlsx",
-                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            st.download_button("Save CSV", csv_bytes(result), name + ".csv", "text/csv")
-    if st.radio("Display", ["Cards", "Table"], horizontal=True) == "Cards":
-        cards(result, view)
+        df = full_df[full_df["Seller"].notna()].copy()
+        df = df.iloc[:, :14]
     else:
-        st.dataframe(result, hide_index=True, width='stretch')
+        df = full_df.copy()
 
+    if "Profit" in df.columns:
+        df = df.drop(columns=["Profit"])
 
-if __name__ == "__main__":
-    main()
+    filtered_df = apply_filters(df, full_df)
+
+    if view == "Buyer":
+        # Drop Id variants so only "Id Buyer" remains
+        drop_cols = ["Id", "ID", "Price", "Terms", "Days Seller", "Amt", "Seller", "Broker"]
+        filtered_df = filtered_df.drop(columns=[col for col in drop_cols if col in filtered_df.columns])
+    elif view == "Seller":
+        drop_cols = ["Id Buyer"]
+        filtered_df = filtered_df.drop(columns=[col for col in drop_cols if col in filtered_df.columns])
+
+    st.markdown(f"### 📋 Showing: {view} View")
+    st.dataframe(arrow_safe(filtered_df), use_container_width=True)
+    export_buttons(filtered_df)
+
+# Advanced filters
+def apply_filters(df, full_df):
+    st.markdown("### 🔍 Advanced Filters")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        shape = st.multiselect("Shape", full_df["Shape"].dropna().unique()) if "Shape" in full_df.columns else []
+        color = st.multiselect("Color", full_df["Color"].dropna().unique()) if "Color" in full_df.columns else []
+        quality = st.multiselect("Quality", full_df["Quality"].dropna().unique()) if "Quality" in full_df.columns else []
+        seller = st.multiselect("Seller", full_df["Seller"].dropna().unique()) if "Seller" in full_df.columns else []
+    with col2:
+        buyer = st.multiselect("Buyer", full_df["Buyer"].dropna().unique()) if "Buyer" in full_df.columns else []
+        pointer = st.multiselect("Pointer", full_df["Pointer"].dropna().unique()) if "Pointer" in full_df.columns else []
+        size = st.multiselect("Size (mm)", full_df["Size (mm)"].dropna().unique()) if "Size (mm)" in full_df.columns else []
+
+        # Date range filter with default ignored
+        ignore_date = st.checkbox("Ignore date filter (show all dates)", value=True)
+        today = datetime.date.today()
+        default_start = today.replace(day=1)
+        default_end = today
+        date_range = st.date_input("📅 Date Range", value=(default_start, default_end), disabled=ignore_date)
+
+        if not ignore_date and all(date_range):
+            st.caption(f"🗓 Selected range: {date_range[0].strftime('%d-%m-%Y')} to {date_range[1].strftime('%d-%m-%Y')}")
+
+    logic = st.radio("Filter Logic", ["AND", "OR"], horizontal=True)
+
+    filters = {
+        "Shape": shape,
+        "Color": color,
+        "Quality": quality,
+        "Seller": seller,
+        "Buyer": buyer,
+        "Pointer": pointer,
+        "Size (mm)": size
+    }
+
+    # Parse 'Date' for filtering
+    if "Date" in df.columns:
+        df["Date"] = pd.to_datetime(df["Date"], format="%d-%m-%Y", errors="coerce")
+
+    if logic == "AND":
+        for col, values in filters.items():
+            if values and col in df.columns:
+                df = df[df[col].isin(values)]
+        if not ignore_date and all(date_range) and "Date" in df.columns:
+            start_date, end_date = date_range
+            df = df[(df["Date"] >= pd.to_datetime(start_date)) & (df["Date"] <= pd.to_datetime(end_date))]
+    else:
+        mask = pd.Series(False, index=df.index)
+        for col, values in filters.items():
+            if values and col in df.columns:
+                mask |= df[col].isin(values)
+        if not ignore_date and all(date_range) and "Date" in df.columns:
+            mask |= (df["Date"] >= pd.to_datetime(date_range[0])) & (df["Date"] <= pd.to_datetime(date_range[1]))
+        df = df[mask]
+
+    # Format 'Date' back to dd-mm-yyyy for display
+    if "Date" in df.columns:
+        df["Date"] = df["Date"].dt.strftime("%d-%m-%Y").fillna("")
+
+    return df
+
+# Main logic
+if uploaded_file:
+    full_df = load_data(uploaded_file)
+    if not full_df.empty:
+        show_segmented_view(full_df)
+else:
+    st.info("📎 Please upload an Excel file to begin.")
+       
+        
+      
+    
+      
+    
+
+   
